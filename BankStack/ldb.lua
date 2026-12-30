@@ -61,7 +61,7 @@ dataobject.OnClick = function(frame, button)
 		-- open up the config
 		return InterfaceOptionsFrame_OpenToCategory(LibStub("AceConfigDialog-3.0").BlizOptions.BankStack.BankStack.frame)
 	end
-	if #(core.moves) > 0 then 
+	if core.running then
 		return core.StopStacking(L.aborted)
 	end
 	--Build the keybind that triggered this.  There might be a better way to do this.
@@ -90,6 +90,12 @@ function module:OnInitialize()
 	db = self.db
 	if icon then
 		icon:Register("BankStack", dataobject, self.db.profile.minimap)
+		local function refresh()
+			icon:Refresh("BankStack", db.profile.minimap)
+		end
+		for _, event in ipairs({"OnProfileChanged", "OnProfileCopied", "OnProfileReset"}) do
+			core.db_object.RegisterCallback(self, event, refresh)
+		end
 	end
 	if core.options then
 		core.options.plugins.ldb = {

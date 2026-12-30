@@ -1,7 +1,8 @@
-## Interface: 30300
+## Interface: 50400
+## X-SIRUS-VERSION: 1
 ## Title: BankStack
-## Author: Kemayo
-## Notes: |@Version: 3@|From bags we came, to bank we return
+## Author: Sirus
+## Notes: From bags we came, to bank we return
 ## Version: v19
 ## LoadOnDemand: 0
 ## OptionalDeps: Ace3, LibDBIcon-1.0, tekDebug

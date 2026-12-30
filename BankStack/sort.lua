@@ -11,17 +11,19 @@ local moves = core.moves
 local bagcache = {}
 local bag_groups = {}
 function core.SortBags(arg)
+	if not core.CanStart() then return end
 	for bags in (arg or ""):gmatch("[^%s]+") do
 		bags = core.get_group(bags)
+		if not bags then wipe(bag_groups) return core.announce(0, L.confused) end
 		if bags then
 			if core.check_for_banks(bags) then return wipe(bag_groups) end
-			table.insert(bag_groups, bags)
+			table.insert(bag_groups, core.SortingBags(bags))
 		end
 	end
 	if #bag_groups == 0 then
-		table.insert(bag_groups, core.player_bags)
+		table.insert(bag_groups, core.SortingBags(core.player_bags))
 	end
-	core.ScanBags()
+	if not core.ScanBags(unpack(bag_groups)) then return wipe(bag_groups) end
 	for _, bags in ipairs(bag_groups) do
 		for _, bag in ipairs(bags) do
 			local bagtype = core.IsSpecialtyBag(bag)
@@ -29,14 +31,18 @@ function core.SortBags(arg)
 			if not bagcache[bagtype] then bagcache[bagtype] = {} end
 			table.insert(bagcache[bagtype], bag)
 		end
+		for _, sorted_bags in pairs(bagcache) do
+			core.Stack(sorted_bags, sorted_bags, core.is_partial)
+		end
 		for bagtype, sorted_bags in pairs(bagcache) do
-			if bagtype ~= 'Normal' then
+			if bagtype ~= 'Normal' and bagcache['Normal'] then
 				core.Stack(bagcache['Normal'], sorted_bags)
+				core.Stack(bagcache['Normal'], bagcache['Normal'], core.is_partial)
 				core.Fill(bagcache['Normal'], sorted_bags)
+				core.Stack(bagcache['Normal'], sorted_bags)
 			end
 		end
 		for _, sorted_bags in pairs(bagcache) do
-			core.Stack(sorted_bags, sorted_bags, core.is_partial)
 			core.Sort(sorted_bags)
 			wipe(sorted_bags)
 		end
@@ -95,20 +101,31 @@ local bag_stacks = core.bag_stacks
 local bag_maxstacks = core.bag_maxstacks
 local bag_soulbound = setmetatable({}, {__index = function(self, bagslot)
 	local bag, slot = decode_bagslot(bagslot)
-	local is_soulbound = core.CheckTooltipFor(bag, slot, ITEM_SOULBOUND)
+	local is_soulbound = core.CheckTooltipFor(bag, slot, ITEM_SOULBOUND) or false
 	self[bagslot] = is_soulbound
 	return is_soulbound
 end,})
 local bag_conjured = setmetatable({}, {__index = function(self, bagslot)
 	local bag, slot = decode_bagslot(bagslot)
-	local is_conjured = core.CheckTooltipFor(bag, slot, ITEM_CONJURED)
+	local is_conjured = core.CheckTooltipFor(bag, slot, ITEM_CONJURED) or false
 	self[bagslot] = is_conjured
 	return is_conjured
 end,})
+local function soulbound(key)
+	return bag_soulbound[core.OriginalSlot(key)]
+end
+local function conjured(key)
+	return bag_conjured[core.OriginalSlot(key)]
+end
+local function sameGroup(a, b)
+	return not (core.db.soulbound and soulbound(a) ~= soulbound(b))
+		and not (core.db.conjured and conjured(a) ~= conjured(b))
+end
 local function prime_sort(a, b)
 	local a_name, _, a_rarity, a_level, a_minLevel, a_type, a_subType, a_stackCount, a_equipLoc, a_texture = GetItemInfo(bag_ids[a])
 	local b_name, _, b_rarity, b_level, b_minLevel, b_type, b_subType, b_stackCount, b_equipLoc, b_texture = GetItemInfo(bag_ids[b])
 	if a_level == b_level then
+		if a_name == b_name then return bag_ids[a] < bag_ids[b] end
 		return a_name < b_name
 	else
 		return a_level > b_level
@@ -125,7 +142,7 @@ local function default_sorter(a, b)
 	if (not a_id) or (not b_id) then return a_id end
 	
 	-- are they the same item?
-	if a_id == b_id then
+	if a_id == b_id and sameGroup(a, b) then
 		local a_count = bag_stacks[a]
 		local b_count = bag_stacks[b]
 		if a_count == b_count then
@@ -138,9 +155,9 @@ local function default_sorter(a, b)
 	end
 	
 	-- Conjured items to the back?
-	if core.db.conjured and not bag_conjured[a] == bag_conjured[b] then
-		if bag_conjured[a] then return false end
-		if bag_conjured[b] then return true end
+	if core.db.conjured and conjured(a) ~= conjured(b) then
+		if conjured(a) then return false end
+		if conjured(b) then return true end
 	end
 	
 	local a_name, _, a_rarity, a_level, a_minLevel, a_type, a_subType, a_stackCount, a_equipLoc, a_texture = GetItemInfo(a_id)
@@ -152,18 +169,18 @@ local function default_sorter(a, b)
 		if b_rarity == 0 then return true end
 	end
 	-- Soul shards to the back? (doesn't need equivalence testing, as that's covered above)
-	if core.db.soul then
+	if core.db.soul and a_id ~= b_id then
 		if a_id == 6265 then return false end
 		if b_id == 6265 then return true end
 	end
 	-- Soulbound items to the front?
-	if core.db.soulbound and not bag_soulbound[a] == bag_soulbound[b] then
-		if bag_soulbound[a] then return true end
-		if bag_soulbound[b] then return false end
+	if core.db.soulbound and soulbound(a) ~= soulbound(b) then
+		if soulbound(a) then return true end
+		if soulbound(b) then return false end
 	end
 	
 	-- are they the same type?
-	if item_types[a_type] == item_types[b_type] then
+	if a_type == b_type then
 		if a_rarity == b_rarity then
 			if a_type == L.ARMOR or a_type == L.WEAPON then
 				-- "or -1" because some things are classified as armor/weapon without being equipable; note Everlasting Underspore Frond
@@ -179,29 +196,22 @@ local function default_sorter(a, b)
 				if a_subType == b_subType then
 					return prime_sort(a, b)
 				else
-					return ((item_subtypes[a_type] or {})[a_subType] or 99) < ((item_subtypes[b_type] or {})[b_subType] or 99)
+					local subtypes = item_subtypes[a_type] or {}
+					local i, j = subtypes[a_subType] or 99, subtypes[b_subType] or 99
+					if i == j then return tostring(a_subType) < tostring(b_subType) end
+					return i < j
 				end
 			end
 		else
 			return a_rarity > b_rarity
 		end
 	else
-		return (item_types[a_type] or 99) < (item_types[b_type] or 99)
+		local i, j = item_types[a_type] or 99, item_types[b_type] or 99
+		if i == j then return tostring(a_type) < tostring(b_type) end
+		return i < j
 	end
 end
-local function reverse_sort(a, b) return default_sorter(b, a) end
-
 local bag_sorted = {}
-local bag_locked = {}
-local function update_sorted(source, destination)
-	for i,bs in pairs(bag_sorted) do
-		if bs == source then
-			bag_sorted[i] = destination
-		elseif bs == destination then
-			bag_sorted[i] = source
-		end
-	end
-end
 
 local function should_actually_move(source, destination)
 	-- work out whether a move from source to destination actually makes sense to do
@@ -212,7 +222,9 @@ local function should_actually_move(source, destination)
 	-- nothing's in the source slot
 	if not bag_ids[source] then return end
 	-- slot contents are the same and stack sizes are the same
-	if bag_ids[source] == bag_ids[destination] and bag_stacks[source] == bag_stacks[destination] then return end
+	if bag_ids[source] == bag_ids[destination] then
+		if bag_maxstacks[source] > 1 or sameGroup(source, destination) then return end
+	end
 	
 	-- go for it!
 	return true
@@ -225,7 +237,8 @@ function core.Sort(bags, sorter)
 		core.announce(0, L.already_running, 1, 0, 0)
 		return
 	end
-	if not sorter then sorter = core.db.reverse and reverse_sort or default_sorter end
+	local reverse = not sorter and core.db.reverse
+	sorter = sorter or default_sorter
 	if not item_types then build_sort_order() end
 	
 	for _, bag, slot in core.IterateBags(bags, nil, "both") do
@@ -237,44 +250,38 @@ function core.Sort(bags, sorter)
 	end
 	
 	table.sort(bag_sorted, sorter)
-	--for i,s in ipairs(bag_sorted) do AceLibrary("AceConsole-2.0"):Print(i, core.GetItemLink(decode_bagslot(s))) end -- handy debug list
-	
-	-- We now have bag_sorted, which is a table containing all slots that contain items, in the order
-	-- that they need to be moved into.
-	
-	local another_pass_needed = true
-	while another_pass_needed do
-		-- Multiple "passes" are simulated here, for the purpose of fitting as many moves as possible
-		-- into a single run of the mover, which moves until it finds a locked item, then breaks until
-		-- the game removes the lock. By sequencing moves correctly, locks can be avoided as much as
-		-- possible.
-		another_pass_needed = false
-		local i = 1
-		for _, bag, slot in core.IterateBags(bags, nil, "both") do
-			-- Make sure the origin slot isn't empty; if so no move needs to be scheduled.
-			local destination = encode_bagslot(bag, slot) -- This is like i, increasing as we go on.
-			local source = bag_sorted[i]
-			
-			-- If destination is ignored we skip everything here
-			-- Notably, i does not get incremented.
-			if not core.db.ignore[destination] then
+	local positions = {}
+	for i, key in ipairs(bag_sorted) do positions[key] = i end
+	local index = 1
+	for _, bag, slot in core.IterateBags(bags, reverse, "both") do
+		local destination = encode_bagslot(bag, slot)
+		if not core.db.ignore[destination] then
+			local source = bag_sorted[index]
+			if source ~= destination then
 				if should_actually_move(source, destination) then
-					if not (bag_locked[source] or bag_locked[destination]) then
-						core.AddMove(source, destination)
-						update_sorted(source, destination)
-						bag_locked[source] = true
-						bag_locked[destination] = true
-					else
-						-- If we've moved to the destination or source slots before in this run
-						-- then we pass and request another run. This is to make sure as many
-						-- moves as possible run per pass.
-						another_pass_needed = true
-					end
+					core.AddMove(source, destination)
 				end
-				i = i + 1
+				local displaced = positions[destination]
+				bag_sorted[index], bag_sorted[displaced] = destination, source
+				positions[destination], positions[source] = index, displaced
+			end
+			index = index + 1
+		end
+	end
+	if sorter == default_sorter then
+		local first = {}
+		for _, bag, slot in core.IterateBags(bags, reverse, "both") do
+			local key = encode_bagslot(bag, slot)
+			local variant = core.Variant(key)
+			if variant and not core.db.ignore[key] then
+				local target = first[variant]
+				if not target then
+					first[variant] = key
+				elseif bag_stacks[key] < bag_stacks[target] and bag_stacks[target] == bag_maxstacks[target] then
+					core.AddMove(key, target)
+				end
 			end
 		end
-		wipe(bag_locked)
 	end
 	wipe(bag_soulbound)
 	wipe(bag_conjured)

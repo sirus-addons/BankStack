@@ -13,20 +13,22 @@ local bag_stacks = core.bag_stacks
 local bag_maxstacks = core.bag_maxstacks
 
 function core.BankStack(arg)
+	if not core.CanStart() then return end
 	local from, to
-	if arg and (#arg > 2) then
+	if arg and arg:find("%S") then
 		-- 2 because "x y" would be the minimal declaration of two groups.
 		from, to = string.match(arg, "^([^%s]+)%s+([^%s]+)$")
 		from = core.get_group(from)
 		to = core.get_group(to)
 	end
+	if arg and arg:find("%S") and not (from and to) then return core.announce(0, L.confused) end
 	if not (from and to) then
 		from = core.player_bags
 		to = core.bank_bags
 	end
-	if core.check_for_banks(from) or core.check_for_banks(to) then return end
+	if core.check_for_banks(from, "withdraw") or core.check_for_banks(to, "deposit") then return end
 	
-	core.ScanBags()
+	if not core.ScanBags(from, to) then return end
 	core.Stack(from, to)
 	core.StartStacking()
 end
@@ -41,18 +43,20 @@ do
 	core.is_partial = is_partial
 	local bag_groups = {}
 	function core.Compress(arg)
+		if not core.CanStart() then return end
 		for bags in (arg or ""):gmatch("[^%s]+") do
-			bags = core.get_group(arg)
+			bags = core.get_group(bags)
+			if not bags then wipe(bag_groups) return core.announce(0, L.confused) end
 			if bags then
 				if core.check_for_banks(bags) then return wipe(bag_groups) end
-				table.insert(bag_groups, bags)
+				table.insert(bag_groups, core.SortingBags(bags))
 			end
 		end
 		if #bag_groups == 0 then
-			table.insert(bag_groups, core.player_bags)
+			table.insert(bag_groups, core.SortingBags(core.player_bags))
 		end
 		
-		core.ScanBags()
+		if not core.ScanBags(unpack(bag_groups)) then return wipe(bag_groups) end
 		for _, bags in ipairs(bag_groups) do
 			core.Stack(bags, bags, is_partial)
 		end
@@ -102,9 +106,11 @@ function core.Stack(source_bags, target_bags, can_move)
 					not core.db.ignore[target_slot] -- not ignored
 					and bag_ids[source_slot] -- slot hasn't been emptied
 					and bag_ids[target_slot] == itemid -- target is same as source
+					and core.SameVariant(source_slot, target_slot)
 					and target_slot ~= source_slot -- target *isn't* source
 					and not (bag_stacks[target_slot] == bag_maxstacks[target_slot]) -- target isn't full
 					and not source_used[target_slot] -- already moved from slot
+					and core.CanItemGoInBag(itemid, decode_bagslot(target_slot), bag, slot)
 				then
 					-- can't stack to itself, or to a full slot, or to a slot that has already been used as a source:
 					-- Schedule moving from this slot to the bank slot.
@@ -114,11 +120,7 @@ function core.Stack(source_bags, target_bags, can_move)
 					if bag_stacks[target_slot] == bag_maxstacks[target_slot] then
 						target_items[itemid] = (target_items[itemid] > 1) and (target_items[itemid] - 1) or nil
 					end
-					if bag_stacks[source_slot] == 0 then
-						-- This bag slot is emptied, move on.
-						target_items[itemid] = (target_items[itemid] > 1) and (target_items[itemid] - 1) or nil
-						break
-					end
+					if not bag_ids[source_slot] then break end
 					if not target_items[itemid] then break end
 				end
 			end

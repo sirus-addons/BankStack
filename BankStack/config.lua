@@ -10,7 +10,7 @@ local function print_groups(groups)
 	end
 	table.sort(sorted_bag_groups)
 	for _,group in ipairs(sorted_bag_groups) do
-		announce(0, "-"..group..": "..string.join(", ", unpack(groups[group])), 1, 1, 1)
+		announce(0, "-"..group..": "..table.concat(groups[group], ", "), 1, 1, 1)
 	end
 	wipe(sorted_bag_groups)
 end
@@ -72,7 +72,7 @@ local ignore_options = {
 			get = false,
 			set = function(info, v)
 				local bag, slot = string.match(v, "^([-%d]+) (%d+)$")
-				if bag and slot then
+				if (core.is_valid_bag(tonumber(bag)) or core.is_guild_bank_bag(tonumber(bag))) and tonumber(slot) and tonumber(slot) > 0 and tonumber(slot) < 100 then
 					local bagslot = core.encode_bagslot(tonumber(bag), tonumber(slot))
 					core.db.ignore[bagslot] = true
 					core.announce(0, string.format(L.ignored, bag, slot), 1, 1, 1)
@@ -81,7 +81,8 @@ local ignore_options = {
 			usage = L["[bag] [slot] (see http://wowwiki.com/BagID)"],
 			validate = function(info, v)
 				-- "and true or false" because returning a string counts as false
-				return string.match(v, "^[-%d]+ %d+$") and true or false
+				local bag, slot = v:match("^(%-?%d+) (%d+)$")
+				return (core.is_valid_bag(tonumber(bag)) or core.is_guild_bank_bag(tonumber(bag))) and tonumber(slot) > 0 and tonumber(slot) < 100
 			end,
 		},
 		remove = {
@@ -89,7 +90,7 @@ local ignore_options = {
 			get = false,
 			set = function(info, v)
 				local bag, slot = string.match(v, "^([-%d]+) (%d+)$")
-				if bag and slot then
+				if (core.is_valid_bag(tonumber(bag)) or core.is_guild_bank_bag(tonumber(bag))) and tonumber(slot) and tonumber(slot) > 0 and tonumber(slot) < 100 then
 					local bagslot = core.encode_bagslot(tonumber(bag), tonumber(slot))
 					core.db.ignore[bagslot] = nil
 					announce(0, string.format(L.unignored, bag, slot), 1, 1, 1)
@@ -116,6 +117,7 @@ local group_options = {
 			get = false,
 			set = function(info, v)
 				local group, action = string.match(v, "^([^%s]+) (.*)$")
+				if not group or core.groups[group] then return end
 				if not core.db.groups[group] then
 					core.db.groups[group] = {}
 				end
@@ -129,10 +131,20 @@ local group_options = {
 						announce(0, string.format(L.invalid_bag, v), 1, 0, 0)
 					end
 				end
-				announce(0, string.format(L.group_added, group, string.join(", ", unpack(bags))), 1, 1, 1)
+				announce(0, string.format(L.group_added, group, table.concat(bags, ", ")), 1, 1, 1)
 			end,
 			usage = L["[name] [bagid],[bagid],[bagid]"],
-			validate = function(_, v) return string.match(v, "^[^%s]+ [%d%s,]+$") and true or false end,
+			validate = function(_, v)
+				local group, list = v:match("^(%S+) ([%d%s,%-]+)$")
+				if not group or not list:find("%d") or core.groups[group] then return false end
+				local seen = {}
+				for entry in list:gmatch("[^%s,]+") do
+					local bag = tonumber(entry)
+					if not (core.is_valid_bag(bag) or core.is_guild_bank_bag(bag)) or seen[bag] then return false end
+					seen[bag] = true
+				end
+				return true
+			end,
 		},
 		remove = {
 			name = L["Remove"], desc = L["Remove a group"], type = "input", order = 3,

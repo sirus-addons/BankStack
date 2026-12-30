@@ -13,19 +13,21 @@ local bag_maxstacks = core.bag_maxstacks
 
 local specialty_bags = {}
 function core.FillBags(arg)
+	if not core.CanStart() then return end
 	local to, from
-	if arg and #arg > 2 then
+	if arg and arg:find("%S") then
 		from, to = string.match(arg, "^([^%s]+)%s+([^%s]+)$")
 		from = core.get_group(from)
 		to = core.get_group(to)
 	end
+	if arg and arg:find("%S") and not (from and to) then return core.announce(0, L.confused) end
 	if not (from and to) then
 		from = core.player_bags
 		to = core.bank_bags
 	end
-	if core.check_for_banks(from) or core.check_for_banks(to) then return end
+	if core.check_for_banks(from, "withdraw") or core.check_for_banks(to, "deposit") then return end
 	
-	core.ScanBags()
+	if not core.ScanBags(from, to) then return end
 	core.Stack(from, to)
 	-- first, try to fill any specialty bags
 	for _,bag in ipairs(to) do
@@ -61,15 +63,15 @@ function core.Fill(source_bags, target_bags)
 	for _, bag, slot in core.IterateBags(source_bags, not core.db.reverse, "withdraw") do
 		if #empty_slots == 0 then break end
 		local bagslot = encode_bagslot(bag, slot)
-		local target_bag, target_slot = decode_bagslot(empty_slots[1])
-		if
-			(not core.db.ignore[bagslot])
-			and
-			bag_ids[bagslot]
-			and
-			core.CanItemGoInBag(bag_ids[bagslot], target_bag, bag, slot)
-		then
-			core.AddMove(bagslot, table.remove(empty_slots, 1))
+		local item = bag_ids[bagslot]
+		if item and not core.db.ignore[bagslot] then
+			for i, target in ipairs(empty_slots) do
+				local target_bag = decode_bagslot(target)
+				if core.CanItemGoInBag(item, target_bag, bag, slot) then
+					core.AddMove(bagslot, table.remove(empty_slots, i))
+					break
+				end
+			end
 		end
 	end
 	wipe(empty_slots)

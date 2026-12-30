@@ -21,7 +21,7 @@ function core:EnsureReagentSortBinding()
 			return
 		end
 	end
-	if not binds["CTRL-SHIFT-BUTTON1"] then
+	if binds["CTRL-SHIFT-BUTTON1"] == nil then
 		binds["CTRL-SHIFT-BUTTON1"] = "sortreagent"
 	end
 end
@@ -57,13 +57,17 @@ function core:OnInitialize()
 		},
 	}, "Default")
 	self.db = self.db_object.profile
-	self.db_object.RegisterCallback(self, "OnProfileChanged", function()
+	local function refresh()
 		self.db = self.db_object.profile
+		if self.running then self.StopStacking(L.aborted) end
 		self:EnsureReagentSortBinding()
-	end)
+	end
+	for _, event in ipairs({"OnProfileChanged", "OnProfileCopied", "OnProfileReset"}) do
+		self.db_object.RegisterCallback(self, event, refresh)
+	end
 
 	if oldDB then
-		local copy = function(from, to)
+		local function copy(from, to)
 			for k,v in pairs(from) do
 				if type(v) == 'table' then
 					to[k] = copy(v, type(to[k]) == 'table' and to[k] or {})
@@ -86,14 +90,15 @@ function core:OnInitialize()
 	self:RegisterEvent("BANKFRAME_CLOSED")
 	self:RegisterEvent("GUILDBANKFRAME_OPENED")
 	self:RegisterEvent("GUILDBANKFRAME_CLOSED")
+	self:RegisterEvent("GUILDBANKBAGSLOTS_CHANGED")
 end
 
 local frame = CreateFrame("Frame")
 local t, WAIT_TIME = 0, 0.05
 frame:SetScript("OnUpdate", function(frame, time_since_last)
+	if InCombatLockdown() then return core.StopStacking(L.aborted) end
 	if (core.bankrequired and not core.bank_open) or (core.guildbankrequired and not core.guild_bank_open) then
-		Debug(core.bankrequired and "bank required" or "guild bank required")
-		core.StopStacking(L.at_bank)
+		return core.StopStacking(L.at_bank)
 	end
 	t = t + (time_since_last or 0.01)
 	if t > WAIT_TIME then
@@ -129,7 +134,8 @@ for i = 0, NUM_BAG_SLOTS + NUM_BANKBAGSLOTS do
 	table.insert(all_bags, i)
 end
 core.all_bags = all_bags
-local guild = {51,52,53,54,55,56}
+local guild = {}
+for i = 1, MAX_GUILDBANK_TABS do guild[i] = 50 + i end
 core.guild = guild
 local all_bags_with_guild = {}
 for _,bag in ipairs(all_bags) do table.insert(all_bags_with_guild, bag) end
@@ -138,18 +144,17 @@ for _,bag in ipairs(reagent_bags) do table.insert(all_bags_with_guild, bag) end
 core.all_bags_with_guild = all_bags_with_guild
 
 local function is_valid_bag(bagid)
-	return (bagid == BANK_CONTAINER or ((bagid >= 0) and bagid <= NUM_BAG_SLOTS+NUM_BANKBAGSLOTS))
+	return type(bagid) == "number" and bagid % 1 == 0 and
+		(bagid == BANK_CONTAINER or bagid == REAGENTBANK_CONTAINER or (bagid >= 0 and bagid <= NUM_BAG_SLOTS+NUM_BANKBAGSLOTS))
 end
 core.is_valid_bag = is_valid_bag
 local function is_bank_bag(bagid)
-	return (bagid == BANK_CONTAINER or bagid == REAGENTBANK_CONTAINER or (bagid > NUM_BAG_SLOTS and bagid <= NUM_BANKBAGSLOTS))
+	return is_valid_bag(bagid) and (bagid == BANK_CONTAINER or bagid == REAGENTBANK_CONTAINER or bagid > NUM_BAG_SLOTS)
 end
 core.is_bank_bag = is_bank_bag
 local function is_guild_bank_bag(bagid)
 	-- Note that this is an artificial slot id, which we're using internally to trigger usage of guild bank functions.
-	-- Guild bank slots are: 51, 52, 53, 54, 55, 56.
-	-- I couldn't find a constant for the maximum number of guild bank tabs; it's currently 6.
-	return (bagid > 50 and bagid <= 56)
+	return type(bagid) == "number" and bagid % 1 == 0 and bagid > 50 and bagid <= 50 + MAX_GUILDBANK_TABS
 end
 core.is_guild_bank_bag = is_guild_bank_bag
 
@@ -158,19 +163,14 @@ local core_groups = {
 	bags = player_bags,
 	all = all_bags,
 	guild = guild,
-	guild1 = {51,},
-	guild2 = {52,},
-	guild3 = {53,},
-	guild4 = {54,},
-	guild5 = {55,},
-	guild6 = {56,},
 	reagent = reagent_bags,
 }
+for i, bag in ipairs(guild) do core_groups["guild"..i] = {bag} end
 core.groups = core_groups
 function core.get_group(id)
 	if id == "bank" and core.guild_bank_open then
 		local tab = GetCurrentGuildBankTab()
-		if tab then
+		if tab and tab > 0 then
 			return core_groups["guild" .. tab]
 		end
 	end
@@ -187,7 +187,66 @@ function core.contains_guild_bank_bag(group)
 	end
 end
 
-function core.check_for_banks(bags)
+local function excluded(bag)
+	if bag == 0 then return C_Container.GetBackpackAutosortDisabled() end
+	return bag ~= REAGENTBANK_CONTAINER and not is_guild_bank_bag(bag)
+		and C_Container.GetBagSlotFlag(bag, Enum.BagSlotFlags.DisableAutoSort)
+end
+
+function core.SortingBags(bags)
+	core.sorting = true
+	local active = {}
+	for _, bag in ipairs(bags) do
+		if not excluded(bag) and (not is_guild_bank_bag(bag) or core.GetNumSlots(bag, "both") > 0) then
+			active[#active+1] = bag
+		end
+	end
+	return active
+end
+
+local function reagentLocked(slot)
+	return IsInventoryItemLocked(ReagentBankButtonIDToInvSlotID(slot))
+end
+
+local function cursorBusy()
+	if GetCursorInfo() or CursorHasItem() or (GetCursorMoney() or 0) > 0 then return true end
+	if core.bank_open and IsReagentBankUnlocked() then
+		for slot = 1, GetContainerNumSlots(REAGENTBANK_CONTAINER) do
+			if reagentLocked(slot) then return true end
+		end
+	end
+	return false
+end
+
+local withdrawals = {}
+
+function core.CanStart()
+	if core.running then
+		core.announce(0, L.already_running, 1, 0, 0)
+		return false
+	end
+	wipe(withdrawals)
+	core.bankrequired, core.guildbankrequired, core.sorting = false, false, false
+	if InCombatLockdown() or SpellIsTargeting() or cursorBusy() then
+		core.announce(0, L.aborted, 1, 0, 0)
+		return false
+	end
+	return true
+end
+
+function core.check_for_banks(bags, role)
+	local seen = {}
+	for _, bag in ipairs(bags) do
+		if seen[bag] or not (is_valid_bag(bag) or is_guild_bank_bag(bag)) then
+			core.announce(0, string.format(L.invalid_bag, tostring(bag)), 1, 0, 0)
+			return true
+		end
+		seen[bag] = true
+		if bag == REAGENTBANK_CONTAINER and (not core.bank_open or not IsReagentBankUnlocked() or (GetContainerNumSlots(bag) or 0) <= 0) then
+			core.announce(0, L.at_bank, 1, 0, 0)
+			return true
+		end
+	end
 	--Check {bags} to see if any of them are in the bank / guild bank.  Print a warning if they are.
 	if core.contains_bank_bag(bags) then
 		if not core.bank_open then
@@ -199,6 +258,10 @@ function core.check_for_banks(bags)
 	if core.contains_guild_bank_bag(bags) then
 		if not core.guild_bank_open then
 			core.announce(0, L.at_bank, 1, 0, 0)
+			return true
+		end
+		if #bags == 1 and core.GetNumSlots(bags[1], role or "both") == 0 then
+			core.announce(0, string.format(L.guild_denied, bags[1] - 50), 1, 0, 0)
 			return true
 		end
 		core.guildbankrequired = true
@@ -213,6 +276,7 @@ do
 			tooltip:SetOwner(UIParent, "ANCHOR_NONE")
 			--core.tooltip = tooltip
 		end
+		tooltip:ClearLines()
 		if slot and not bag then
 			-- just showing tooltip for an itemid
 			-- uses rather innocent checking so that slot can be a link or an itemid
@@ -226,10 +290,12 @@ do
 		else
 			tooltip:SetBagItem(bag, slot)
 		end
+		local title = BankStackTooltipTextLeft1 and BankStackTooltipTextLeft1:GetText()
+		if not title or title == "" or title == RETRIEVING_ITEM_INFO or not text then return nil end
 		for i=2, tooltip:NumLines() do
 			local left = _G["BankStackTooltipTextLeft"..i]
 			--local right = _G["BankStackTooltipTextRight"..i]
-			if left and left:IsShown() and string.match(left:GetText(), text) then return true end
+			if left and left:IsShown() and string.find(left:GetText() or "", text, 1, true) then return true end
 			--if right and right:IsShown() and string.match(right:GetText(), text) then return true end
 		end
 		return false
@@ -253,71 +319,47 @@ core.encode_move = encode_move
 core.decode_move = decode_move
 core.link_to_id = link_to_id
 
-do
-	local bag_role, bagiter_forwards, bagiter_backwards
-	function bagiter_forwards(baglist, i)
-		i = i + 1
-		local step = 1
-		for _,bag in ipairs(baglist) do
-			local slots = core.GetNumSlots(bag, bag_role)
-			if i > slots + step then
-				step = step + slots
-			else
-				for slot=1, slots do
-					if step == i then
-						return i, bag, slot
-					end
-					step = step + 1
-				end
-			end
+function core.IterateBags(baglist, reverse, role)
+	local step = reverse and -1 or 1
+	local index = reverse and #baglist + 1 or 0
+	local bag, slot, slots
+	local n = 0
+	return function()
+		while not bag or slot < 1 or slot > slots do
+			index = index + step
+			bag = baglist[index]
+			if not bag then return end
+			slots = core.GetNumSlots(bag, role)
+			slot = reverse and slots or 1
 		end
-		bag_role = nil
-	end
-	function bagiter_backwards(baglist, i)
-		i = i + 1
-		local step = 1
-		for ii=#baglist, 1, -1 do
-			local bag = baglist[ii]
-			local slots = core.GetNumSlots(bag, bag_role)
-			if i > slots + step then
-				step = step + slots
-			else
-				for slot=slots, 1, -1 do
-					if step == i then
-						return i, bag, slot
-					end
-					step = step + 1
-				end
-			end
-		end
-		bag_role = nil
-	end
-
-	-- Iterate over bags and slots
-	-- e.g. for _, bag, slot in core.IterateBags({1,2,3}) do ... end
-	function core.IterateBags(baglist, reverse, role)
-		bag_role = role
-		return (reverse and bagiter_backwards or bagiter_forwards), baglist, 0
+		n = n + 1
+		local current = slot
+		slot = slot + step
+		return n, bag, current
 	end
 end
 
 -- Wrapper functions to allow for pretending that the guild bank and bags are the same.
 function core.GetNumSlots(bag, role)
-	-- role: "withdraw", "deposit", "both"; defaults to "both", as that is the most restrictive
-	-- (Whether you intend to put things into or take things out of this bag.  Only affects guild bank slots.)
-	-- The main complication here is the guild bank.
 	if is_guild_bank_bag(bag) then
-		if not role then role = "deposit" end
 		local tab = bag - 50
-		local name, icon, canView, canDeposit, numWithdrawals = GetGuildBankTabInfo(tab)
-		--(numWithdrawals is negative if you have unlimited withdrawals available.)
-		if name and canView and ((role == "withdraw" and numWithdrawals ~= 0) or (role == "deposit" and canDeposit) or (role == "both" and numWithdrawals ~= 0 and canDeposit)) then
-			return 98 -- MAX_GUILDBANK_SLOTS_PER_TAB (some bag addons stop Blizzard_GuildBankUI from loading, making the constant unavailable)
+		if not core.guild_bank_open or tab > (GetNumGuildBankTabs() or 0) then return 0 end
+		local name, icon, view, deposit, limit, remaining = GetGuildBankTabInfo(tab)
+		if not name or (view ~= true and view ~= 1) then return 0 end
+		deposit = deposit == true or deposit == 1
+		local withdraw = type(limit) == "number" and limit ~= 0 and type(remaining) == "number" and remaining ~= 0
+		if withdraw and remaining > 0 then
+			withdrawals[bag] = math.min(withdrawals[bag] or remaining, remaining)
 		end
-	else
-		return GetContainerNumSlots(bag)
+		withdraw = withdraw and withdrawals[bag] ~= 0
+		if role == "withdraw" and not withdraw then return 0 end
+		if role == "both" and not (withdraw and deposit) then return 0 end
+		if (role == "deposit" or not role) and not deposit then return 0 end
+		return MAX_GUILDBANK_SLOTS_PER_TAB or 98
 	end
-	return 0
+	if not is_valid_bag(bag) or (is_bank_bag(bag) and not core.bank_open) then return 0 end
+	if bag == REAGENTBANK_CONTAINER and not IsReagentBankUnlocked() then return 0 end
+	return GetContainerNumSlots(bag) or 0
 end
 
 function core.GetItemInfo(bag, slot)
@@ -362,27 +404,24 @@ function core.CanItemGoInBag(item, bag, from_bag, from_slot)
 		if type(itemID) == "string" then
 			itemID = tonumber(string.match(itemID, "item:(%d+)"))
 		end
-		if type(IsReagentItem) == "function" then
-			return itemID and IsReagentItem(itemID) or false
-		end
-		return true
+		return itemID and IsReagentBankUnlocked() and IsReagentItem(itemID) or false
 	end
 	if is_guild_bank_bag(bag) then
 		-- almost anything can go in a guild bank... apart from:
 		local tip_bag, tip_slot = from_bag or false, from_slot or item
 		if
-			core.CheckTooltipFor(tip_bag, tip_slot, ITEM_SOULBOUND)
+			core.CheckTooltipFor(tip_bag, tip_slot, ITEM_SOULBOUND) ~= false
 			or
-			core.CheckTooltipFor(tip_bag, tip_slot, ITEM_CONJURED)
+			core.CheckTooltipFor(tip_bag, tip_slot, ITEM_CONJURED) ~= false
 			or
-			core.CheckTooltipFor(tip_bag, tip_slot, ITEM_BIND_QUEST)
+			core.CheckTooltipFor(tip_bag, tip_slot, ITEM_BIND_QUEST) ~= false
 		then
 			return false
 		end
 		return true
 	end
 	-- since we now know this isn't a guild bank we can just use the bag id provided
-	local item_family = GetItemFamily(item)
+	local item_family = GetItemFamily(item) or 0
 	if item_family > 0 then
 		-- if the item is a profession bag, this will actually be the bag_family, and it should be zero
 		local equip_slot = select(9, GetItemInfo(item))
@@ -391,7 +430,7 @@ function core.CanItemGoInBag(item, bag, from_bag, from_slot)
 		end
 	end
 	local bag_family = select(2, GetContainerNumFreeSlots(bag))
-	return bag_family == 0 or bit.band(item_family, bag_family) > 0
+	return bag_family == 0 or (bag_family and bit.band(item_family, bag_family) > 0) or false
 end
 
 --Respond to events:
@@ -400,13 +439,23 @@ function core:BANKFRAME_OPENED()
 end
 function core:BANKFRAME_CLOSED()
 	core.bank_open = false
+	if core.running and core.bankrequired then core.StopStacking(L.at_bank) end
+end
+local guildReady = {}
+function core:GUILDBANKBAGSLOTS_CHANGED(event, tab)
+	if not core.guild_bank_open then return end
+	if type(tab) ~= "number" then tab = GetCurrentGuildBankTab() end
+	if tab and tab > 0 then guildReady[tab] = true end
 end
 function core:GUILDBANKFRAME_OPENED()
+	wipe(guildReady)
 	core.guild_bank_open = true
 	Debug("GUILDBANKFRAME_OPENED")
 end
 function core:GUILDBANKFRAME_CLOSED()
 	core.guild_bank_open = false
+	wipe(guildReady)
+	if core.running and core.guildbankrequired then core.StopStacking(L.at_bank) end
 	Debug("GUILDBANKFRAME_CLOSED")
 end
 
@@ -416,12 +465,64 @@ core.moves = moves
 local bag_ids = {}
 local bag_stacks = {}
 local bag_maxstacks = {}
+local items = {}
+
+local function variant(link, stackable)
+	if type(link) ~= "string" then return end
+	local key = link:match("|H(item:[^|]+)|h") or link:match("^(item:[^|]+)$")
+	if not key then return end
+	if stackable then
+		local id, enchant, a, b, c, d, suffix, unique, level, reforge, upgrade, extra = strsplit(":", key:sub(6))
+		if not extra and not (table.concat({enchant or "", a or "", b or "", c or "", d or "",
+			suffix or "", reforge or "", upgrade or ""}):find("[^0]")) then
+			return "item:" .. id
+		end
+	end
+	return key
+end
+
+function core.SameVariant(source, target)
+	return items[source] and items[target] and items[source].key == items[target].key
+end
+
+function core.Variant(key)
+	return items[key] and items[key].key
+end
+
+function core.OriginalSlot(key)
+	return items[key].origin
+end
+
+local function readSlot(bag, slot)
+	local texture, amount, locked = core.GetItemInfo(bag, slot)
+	if locked or (bag == REAGENTBANK_CONTAINER and reagentLocked(slot)) then return false end
+	local guild = is_guild_bank_bag(bag)
+	local link = core.GetItemLink(bag, slot)
+	local id = link_to_id(link)
+	local currentID = not guild and GetContainerItemID(bag, slot)
+	if not id then
+		if texture or link or currentID or (amount and amount > 0) then return false end
+		return nil
+	end
+	if not guild and currentID ~= id then return false end
+	if not texture or not amount or amount < 1 then return false end
+	local name, _, quality, level, _, _, _, limit = GetItemInfo(id)
+	if not name or not quality or quality < 0 or not level or not limit or limit < 1 then return false end
+	local key = variant(link, limit > 1)
+	if not key then return false end
+	local instance
+	if not guild and bag ~= REAGENTBANK_CONTAINER then
+		instance = GetContainerItemGUID(bag, slot)
+		if (bag >= 0 and bag <= NUM_BAG_SLOTS and not instance) or (instance and IsItemLockedByGUID(instance)) then return false end
+	end
+	return {id = id, key = key, instance = instance, limit = limit, origin = encode_bagslot(bag, slot)}, amount
+end
 core.bag_ids, core.bag_stacks, core.bag_maxstacks = bag_ids, bag_stacks, bag_maxstacks
 local function update_location(from, to)
 	-- When I move something from (3,12) to (0,1), the contents of (0,1) are now in (3,12).
 	-- Therefore if I find later that I need to move something from (0,1), I actually need to move whatever wound up in (3,12).
 	-- This function updates the various cache tables to reflect current locations.
-	if (bag_ids[from] == bag_ids[to]) and (bag_stacks[to] < bag_maxstacks[to]) then
+	if core.SameVariant(from, to) and bag_stacks[to] < bag_maxstacks[to] then
 		-- If they're the same type we might have to deal with stacking.
 		local stack_size = bag_maxstacks[to]
 		if (bag_stacks[to] + bag_stacks[from]) > stack_size then
@@ -433,165 +534,181 @@ local function update_location(from, to)
 			bag_stacks[to] = bag_stacks[to] + bag_stacks[from]
 			bag_stacks[from] = nil
 			bag_ids[from] = nil
+			items[from] = nil
 			bag_maxstacks[from] = nil
 		end
 	else
+		items[from], items[to] = items[to], items[from]
 		bag_ids[from], bag_ids[to] = bag_ids[to], bag_ids[from]
 		bag_stacks[from], bag_stacks[to] = bag_stacks[to], bag_stacks[from]
 		bag_maxstacks[from], bag_maxstacks[to] = bag_maxstacks[to], bag_maxstacks[from]
 	end
 end
-function core.ScanBags()
-	for _, bag, slot in core.IterateBags(all_bags_with_guild) do
-		local bagslot = encode_bagslot(bag, slot)
-		local itemid = link_to_id(core.GetItemLink(bag, slot))
-		if itemid then
-			bag_ids[bagslot] = itemid
-			bag_stacks[bagslot] = select(2, core.GetItemInfo(bag, slot))
-			bag_maxstacks[bagslot] = select(8, GetItemInfo(itemid))
+local planned = {}
+local pending, lastProgress
+
+function core.ScanBags(...)
+	wipe(items)
+	wipe(bag_ids)
+	wipe(bag_stacks)
+	wipe(bag_maxstacks)
+	local scanned = {}
+	for index = 1, select("#", ...) do
+		local bags = select(index, ...)
+		for _, bag in ipairs(bags) do
+			if not scanned[bag] then
+				scanned[bag] = true
+				local slots = core.GetNumSlots(bag, "scan")
+				if slots >= 100 then core.StopStacking(L.confused) return false end
+				if slots > 0 and is_guild_bank_bag(bag) and not guildReady[bag - 50] then
+					QueryGuildBankTab(bag - 50)
+					core.StopStacking(string.format(L.guild_pending, bag - 50))
+					return false
+				end
+				for slot = 1, slots do
+					local item, count = readSlot(bag, slot)
+					if item == false then
+						core.StopStacking(L.confused)
+						return false
+					end
+					if item then
+						local key = encode_bagslot(bag, slot)
+						items[key] = item
+						bag_ids[key], bag_stacks[key], bag_maxstacks[key] = item.id, count, item.limit
+					end
+				end
+			end
 		end
 	end
+	return true
 end
+
 function core.AddMove(source, destination)
+	local move = {
+		source = source, target = destination,
+		sourceItem = items[source], sourceCount = bag_stacks[source],
+		targetItem = items[destination], targetCount = bag_stacks[destination],
+	}
 	update_location(source, destination)
+	move.fromItem, move.fromCount = items[source], bag_stacks[source]
+	move.toItem, move.toCount = items[destination], bag_stacks[destination]
+	table.insert(planned, 1, move)
 	table.insert(moves, 1, encode_move(source, destination))
 end
 
-local moves_underway, last_itemid, lock_stop
-local MOVES_PER_RUN, PROCESSING_WAIT = 5, 0.1
-local move_tracker = {}
-
-local function debugtime(start, msg) Debug("took", GetTime() - start, msg or '') end
-function core.DoMoves()
-	Debug("DoMoves", #moves)
-	if CursorHasItem() then
-		local itemid = link_to_id(select(3, GetCursorInfo()))
-		if last_itemid ~= itemid then
-			-- We didn't pick up whatever is on the cursor; things could get really screwed up if we carry on. Abort!
-			Debug("Aborted because", last_itemid or 'nil', '~=', itemid or 'nil')
-			return core.StopStacking(L.confused)
-		end
+local function matches(key, expected, amount)
+	local bag, slot = decode_bagslot(key)
+	local current, count = readSlot(bag, slot)
+	if current == false then return nil end
+	if not expected then return current == nil end
+	if not current or count ~= amount or current.key ~= expected.key or current.limit ~= expected.limit then return false end
+	if not is_guild_bank_bag(bag) and bag ~= REAGENTBANK_CONTAINER then
+		if expected.instance and current.instance ~= expected.instance then return false end
+		if not expected.instance then expected.instance = current.instance end
 	end
-	
-	if lock_stop then
-		Debug("Checking whether it's safe to move again")
-		for slot,itemid in pairs(move_tracker) do
-			Debug("checking whether", slot, "contains", itemid, link_to_id(core.GetItemLink(decode_bagslot(slot))))
-			if link_to_id(core.GetItemLink(decode_bagslot(slot))) ~= itemid then
-				Debug("Stopping DoMoves because last move hasn't happened yet.", slot, itemid)
-				WAIT_TIME = PROCESSING_WAIT
-				return --give processing time to happen
-			end
-			move_tracker[slot] = nil
-		end
-	end
-	
-	last_itemid, lock_stop = nil, nil
-	wipe(move_tracker)
-	
-	if core.dataobject then core.dataobject.text = #moves .. " moves to go" end
-	local start, success, move_id, target_id, move_source, move_target, was_guild
-	local moved = 0
-	start = GetTime()
-	if #moves > 0 then for i=#moves, 1, -1 do
-		success, move_id, move_source, target_id, move_target, was_guild = core.DoMove(moves[i])
-		if not success then
-			debugtime(start, move_id or 'unspecified') -- repurposing for debugging
-			WAIT_TIME = PROCESSING_WAIT
-			lock_stop = true
-			return -- take a break!
-		end
-		move_tracker[move_source] = target_id
-		move_tracker[move_target] = move_id
-		last_itemid = move_id
-		table.remove(moves, i)
-		moved = moved + 1
-		if moves[i-1] then
-			-- Guild bank CursorHasItem/CursorItemInfo isn't working, so slow down for it.
-			if was_guild then
-				local next_source, next_target = decode_move(moves[i-1])
-				if core.db.conservative_guild or move_tracker[next_source] or move_tracker[next_target] then
-					Debug("fake-guild-locking is in effect", core.db.conservative_guild and "conservative" or "locking")
-					WAIT_TIME = PROCESSING_WAIT
-					lock_stop = true
-					debugtime(start, 'guild bank sucks')
-					return
-				end
-			end
-			if moved >= MOVES_PER_RUN then
-				WAIT_TIME = PROCESSING_WAIT
-				debugtime(start, "throttle")
-				return
-			end
-		end
-	end end
-	debugtime(start, 'done')
-	core.announce(1, L.complete, 1, 1, 1)
-	core.StopStacking()
+	return true
 end
 
-function core.DoMove(move)
-	if CursorHasItem() then
-		return false, 'cursorhasitem'
+local function holding(key, item)
+	local kind, id, link = GetCursorInfo()
+	local bag, slot = decode_bagslot(key)
+	if kind == "item" then
+		if id ~= item.id or (link and variant(link, item.limit > 1) ~= item.key) then return false end
+		if item.instance then
+			local location = C_Cursor.GetCursorItem()
+			if location and C_Item.GetItemGUID(location) ~= item.instance then return false end
+		end
+		return true
 	end
+	if bag == REAGENTBANK_CONTAINER then
+		return (not kind or kind == "reagentbank") and reagentLocked(slot)
+	end
+	if is_guild_bank_bag(bag) and (not kind or kind == "guildbank" or kind == "guildbankitem") then
+		return select(3, core.GetItemInfo(bag, slot)) and variant(core.GetItemLink(bag, slot), item.limit > 1) == item.key
+	end
+	return false
+end
+
+function core.DoMoves()
+	if not core.running then return end
+	if InCombatLockdown() or SpellIsTargeting() then return core.StopStacking(L.aborted) end
+	if GetTime() - lastProgress > 5 then return core.StopStacking(L.confused) end
+	if pending then
+		if GetCursorInfo() or CursorHasItem() then
+			if holding(pending.source, pending.sourceItem) then return end
+			return core.StopStacking(L.aborted)
+		end
+		if not matches(pending.source, pending.fromItem, pending.fromCount)
+			or not matches(pending.target, pending.toItem, pending.toCount) then return end
+		pending = nil
+		lastProgress = GetTime()
+	end
+	if #moves == 0 then
+		core.announce(1, L.complete, 1, 1, 1)
+		return core.StopStacking()
+	end
+	local move = planned[#moves]
+	local source = matches(move.source, move.sourceItem, move.sourceCount)
+	local target = matches(move.target, move.targetItem, move.targetCount)
+	if source == false or target == false then return core.StopStacking(L.confused) end
+	if not source or not target then return end
+	local sent = core.DoMove(moves[#moves], move)
+	if not core.running or planned[#moves] ~= move then return end
+	if not sent then return core.StopStacking(L.confused) end
+	pending = table.remove(planned)
+	table.remove(moves)
+	lastProgress = GetTime()
+	if core.dataobject then core.dataobject.text = string.format(L.to_move, #moves) end
+end
+
+function core.DoMove(move, plan)
+	if not plan or InCombatLockdown() or SpellIsTargeting() or cursorBusy() then return false end
 	local source, target = decode_move(move)
+	if source ~= plan.source or target ~= plan.target then return false end
 	local source_bag, source_slot = decode_bagslot(source)
 	local target_bag, target_slot = decode_bagslot(target)
-	local _, source_count, source_locked = core.GetItemInfo(source_bag, source_slot)
-	local _, target_count, target_locked = core.GetItemInfo(target_bag, target_slot)
-	
-	if source_locked or target_locked then
-		return false, 'source/target_locked'
+	local item, other = plan.sourceItem, plan.targetItem
+	if not item or (other and other.id == item.id and item.limit > 1 and other.key ~= item.key) then return false end
+	local merge = other and item.key == other.key and plan.targetCount < item.limit
+	local function allowed()
+		if not core.running or planned[#moves] ~= plan or InCombatLockdown() or SpellIsTargeting() then return false end
+		if core.db.ignore[source] or core.db.ignore[target] then return false end
+		if core.sorting and (excluded(source_bag) or excluded(target_bag)) then return false end
+		if source_slot > core.GetNumSlots(source_bag, "withdraw") or target_slot > core.GetNumSlots(target_bag, "deposit") then return false end
+		if other and not merge and (target_slot > core.GetNumSlots(target_bag, "withdraw")
+			or source_slot > core.GetNumSlots(source_bag, "deposit")) then return false end
+		return true
 	end
-
-	local source_link = core.GetItemLink(source_bag, source_slot)
-	local source_itemid = link_to_id(source_link)
-	local target_itemid = link_to_id(core.GetItemLink(target_bag, target_slot))
-	if not source_itemid then
-		if move_tracker[source] then
-			return false, 'move incomplete'
-		else
-			Debug("Aborted because not source_itemid", source_bag, source_slot, source_link, source_itemid or 'nil')
-			return core.StopStacking(L.confused)
-		end
-	end
-	local stack_size = select(8, GetItemInfo(source_itemid))
-	
-	core.announce(2, string.format(L.moving, source_link), 1,1,1)
-	
-	if
-		(source_itemid == target_itemid)
-		and
-		(target_count ~= stack_size)
-		and
-		((target_count + source_count) > stack_size)
-	then
-		core.SplitItem(source_bag, source_slot, stack_size - target_count)
+	if not allowed() or not core.CanItemGoInBag(item.id, target_bag, source_bag, source_slot) then return false end
+	if other and not merge and not core.CanItemGoInBag(other.id, source_bag, target_bag, target_slot) then return false end
+	core.announce(2, string.format(L.moving, core.GetItemLink(source_bag, source_slot)), 1, 1, 1)
+	if merge and plan.targetCount + plan.sourceCount > item.limit then
+		core.SplitItem(source_bag, source_slot, item.limit - plan.targetCount)
 	else
 		core.PickupItem(source_bag, source_slot)
 	end
-	local guildbank = is_guild_bank_bag(source_bag)
-	if CursorHasItem() or guildbank then
-		-- CursorHasItem doesn't work on the guild bank
-		core.PickupItem(target_bag, target_slot)
+	if not allowed() or not holding(source, item) or not matches(target, other, plan.targetCount) then return false end
+	core.PickupItem(target_bag, target_slot)
+	if (GetCursorInfo() or CursorHasItem()) and not holding(source, item) then
+		if merge or not other or not allowed() or not holding(target, other) or not matches(source, nil) then return false end
+		core.PickupItem(source_bag, source_slot)
 	end
-
-	if guildbank then
-		QueryGuildBankTab(source_bag - 50)
+	if not core.running or planned[#moves] ~= plan then return false end
+	if source_bag ~= target_bag then
+		if withdrawals[source_bag] then withdrawals[source_bag] = withdrawals[source_bag] - 1 end
+		if other and not merge and withdrawals[target_bag] then withdrawals[target_bag] = withdrawals[target_bag] - 1 end
 	end
-	if is_guild_bank_bag(target_bag) then
-		QueryGuildBankTab(target_bag - 50)
-	end
-	
-	-- Debug("Moved", source, source_itemid, target, target_itemid, guildbank)
-	return true, source_itemid, source, target_itemid, target, guildbank
+	if is_guild_bank_bag(source_bag) then QueryGuildBankTab(source_bag - 50) end
+	if is_guild_bank_bag(target_bag) then QueryGuildBankTab(target_bag - 50) end
+	return true
 end
 
 function core.StartStacking()
+	wipe(items)
 	wipe(bag_maxstacks)
 	wipe(bag_stacks)
 	wipe(bag_ids)
-	wipe(move_tracker)
+	pending, lastProgress = nil, GetTime()
 	
 	if #moves > 0 then
 		core.running = true
@@ -599,15 +716,18 @@ function core.StartStacking()
 		frame:Show()
 	else
 		core.announce(1, L.perfect, 1, 1, 1)
+		core.StopStacking()
 	end
 end
 
 function core.StopStacking(message)
 	core.running = false
+	core.sorting = false
 	core.bankrequired = false
 	core.guildbankrequired = false
 	wipe(moves)
-	wipe(move_tracker)
+	wipe(planned)
+	pending = nil
 	frame:Hide()
 	if core.dataobject then
 		core.dataobject.text = core.dataobject.label
@@ -624,15 +744,9 @@ do
 	}
 	function core.IsSpecialtyBag(bagid)
 		if safe[bagid] or is_guild_bank_bag(bagid) or bagid == REAGENTBANK_CONTAINER then return false end
-		local invslot = ContainerIDToInventoryID(bagid)
-		if not invslot then return false end
-		local bag = GetInventoryItemLink("player", invslot)
-		if not bag then return false end
-		local item_type, item_subtype = select(6, GetItemInfo(bag))
-		if item_type == L.CONTAINER and item_subtype == L.BAG then
-			return false
-		end
-		return item_subtype
+		local _, family = GetContainerNumFreeSlots(bagid)
+		if not family or family == 0 then return false end
+		return family
 	end
 end
 
